@@ -26,6 +26,7 @@
 
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
+#define LIMIT_FLAG        0x01U   // the "limit hit" doorbell
 
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
@@ -34,7 +35,7 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 /* Shared hardware handles */
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
-static volatile bool     s_safety_active = false;
+static osThreadId_t      s_motion_handle;   // used to message MotionTask
 
 typedef struct {
     bool     stable;
@@ -90,10 +91,13 @@ static void MotionTask(void* arg) {
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
 
-        float cmd_deg = Profiler_Update(&prof, dt);
-        if (!s_safety_active) {
-            Servo_SetAngle(&s_arm, cmd_deg);
+        uint32_t flags = osThreadFlagsWait(LIMIT_FLAG, osFlagsWaitAny, 0U); // Check for the message without waiting
+        if (((flags & osFlagsError) == 0U) && ((flags & LIMIT_FLAG) != 0U)) {
+            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);   // new goal: 0 deg
         }
+
+        float cmd_deg = Profiler_Update(&prof, dt);
+        Servo_SetAngle(&s_arm, cmd_deg);                 // only servo command
 
         next_tick += MOTION_PERIOD_MS;
         (void)osDelayUntil(next_tick);
@@ -115,12 +119,10 @@ static void SafetyTask(void* arg) {
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
         if (limit_btn.stable) {
-            s_safety_active = true;
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            Servo_SetAngle(&s_arm, ARM_SAFE_ANGLE);
+            (void)osThreadFlagsSet(s_motion_handle, LIMIT_FLAG);   // tell MotionTask
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            s_safety_active = false;
         }
 
         next_tick += SAFETY_PERIOD_MS;
@@ -145,6 +147,6 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
-    (void)osThreadNew(MotionTask, NULL, &s_motion_attr);
+    s_motion_handle = osThreadNew(MotionTask, NULL, &s_motion_attr);   // keep the handle
     (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
 }
