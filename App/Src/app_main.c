@@ -4,6 +4,10 @@
 #include "servo.h"
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
+#include "encoder.h"
+#include "ema.h"
+#include "telemetry.h"
+#include "uart_tx.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -36,6 +40,12 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
 static osThreadId_t      s_motion_handle;   // used to message MotionTask
+
+#define EMA_ALPHA 0.2f   /* smaller = smoother but slower */
+static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };    // encoder timer
+static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };  // telemetry
+static Encoder_t          s_encoder;
+static Ema_t              s_vel_filter;
 
 typedef struct {
     bool     stable;
@@ -112,11 +122,28 @@ static void SafetyTask(void* arg) {
 
     Debounce_Init(&limit_btn, false, next_tick);
 
+     uint32_t last_ms = next_tick;   // time of last encoder update
+
     for (;;) {
         uint32_t now       = osKernelGetTickCount();
         bool     raw_limit = (GPIOExt_ReadPin(BTN_LIMIT_PORT, BTN_LIMIT_PIN) != 0U);
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
+
+         if (Encoder_Update(&s_encoder, (float)(now - last_ms) / 1000.0f)) {
+            last_ms = now;
+
+            float raw_vel_deg_s = Encoder_GetVelocityDegS(&s_encoder);
+            float values[3] = { Encoder_GetAngleDeg(&s_encoder),
+                                raw_vel_deg_s,
+                                Ema_Update(&s_vel_filter, raw_vel_deg_s) };
+
+            uint8_t frame[TELEMETRY_FRAME_SIZE(3)];   // pack floats into bytes
+            size_t  len = Telemetry_PackFrame(frame, sizeof(frame), now, values, 3U);
+            if (len > 0U) {
+                UART_SendBytes(&s_huart1, frame, (uint16_t)len);
+            }
+        }
 
         if (limit_btn.stable) {
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
@@ -146,6 +173,8 @@ void App_Init(void) {
     Servo_Init(&s_arm, &s_htim2, TIM_CHANNEL_1);
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
+    Encoder_Init(&s_encoder, &s_htim3);
+    (void)Ema_Init(&s_vel_filter, EMA_ALPHA);
 
     s_motion_handle = osThreadNew(MotionTask, NULL, &s_motion_attr);   // keep the handle
     (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);

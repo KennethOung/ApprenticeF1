@@ -149,3 +149,18 @@ add_executable(test_encoder tests/test_encoder.c tests/mock_qei_sync.c)
 target_include_directories(test_encoder PRIVATE tests Sim/Mocks)
 target_link_libraries(test_encoder PRIVATE app_encoder)
 add_test(NAME test_encoder COMMAND test_encoder)
+if(ENABLE_SANITIZERS)
+    target_compile_options(test_encoder PRIVATE -fsanitize=address,undefined)
+    target_link_options(test_encoder PRIVATE -fsanitize=address,undefined)
+endif()
+
+add_executable(test_ema tests/test_ema.c)
+target_link_libraries(test_ema PRIVATE app_ema)
+if(ENABLE_SANITIZERS)
+    target_compile_options(test_ema PRIVATE -fsanitize=address,undefined)
+    target_link_options(test_ema PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME test_ema COMMAND test_ema)
+
+# without this, sim_app fails with "undefined reference to QEI_Init"
+target_sources(sim_app PRIVATE Sim/Stubs/sim_qei.c)
