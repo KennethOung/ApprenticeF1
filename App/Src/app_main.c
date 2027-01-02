@@ -4,6 +4,11 @@
 #include "servo.h"
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
+#include "encoder.h"
+#include "ema.h"
+#include "telemetry.h"
+#include "uart_tx.h"
+#include <math.h>       // for fabsf()
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,7 +31,12 @@
 
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
-#define LIMIT_FLAG        0x01U   // the "limit hit" doorbell
+#define LIMIT_FLAG        0x01U   // the "limit hit" signal for MotionTask
+#define OVERSPEED_DPS   100.0f  /* filtered speed that counts as a disturbance */
+#define FAULT_HOLD_MS   2000U   /* stay safe this long after the last trip     */
+#define STALE_ERROR_DEG  25.0f  /* command vs encoder gap that is too big */
+#define STALE_TIME_MS    200U   /* gap must last this long                */
+#define STALE_ALIVE_DEG  2.0f   /* movement that proves encoder is alive  */
 
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
@@ -36,6 +46,13 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
 static osThreadId_t      s_motion_handle;   // used to message MotionTask
+static volatile float s_cmd_deg;  // MotionTask writes, SafetyTask reads
+
+#define EMA_ALPHA 0.2f   /* smaller = smoother but slower */
+static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };    // encoder timer
+static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };  // telemetry
+static Encoder_t          s_encoder;
+static Ema_t              s_vel_filter;
 
 typedef struct {
     bool     stable;
@@ -112,13 +129,59 @@ static void SafetyTask(void* arg) {
 
     Debounce_Init(&limit_btn, false, next_tick);
 
+    uint32_t last_ms = next_tick;   // time of last encoder update
+    bool     overspeed = false;  // is the fault active?
+    uint32_t trip_ms   = 0U;     // when it last tripped
+    bool     stale          = false;
+    uint32_t gap_start_ms   = 0U;
+    float    frozen_enc_deg = 0.0f;
+
     for (;;) {
         uint32_t now       = osKernelGetTickCount();
         bool     raw_limit = (GPIOExt_ReadPin(BTN_LIMIT_PORT, BTN_LIMIT_PIN) != 0U);
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
-        if (limit_btn.stable) {
+         if (Encoder_Update(&s_encoder, (float)(now - last_ms) / 1000.0f)) {
+            last_ms = now;
+
+            float raw_vel_deg_s = Encoder_GetVelocityDegS(&s_encoder);
+            float ema_vel_deg_s = Ema_Update(&s_vel_filter, raw_vel_deg_s);
+            float values[3] = { Encoder_GetAngleDeg(&s_encoder),
+                                raw_vel_deg_s,
+                                ema_vel_deg_s };
+
+            // fabsf: a shove in either direction counts
+            if (fabsf(ema_vel_deg_s) > OVERSPEED_DPS) {
+                overspeed = true;
+                trip_ms   = now;
+            }
+
+            uint8_t frame[TELEMETRY_FRAME_SIZE(3)];   // pack floats into bytes
+            size_t  len = Telemetry_PackFrame(frame, sizeof(frame), now, values, 3U);
+            if (len > 0U) {
+                UART_SendBytes(&s_huart1, frame, (uint16_t)len);
+            }
+        }
+
+        if (overspeed && ((now - trip_ms) >= FAULT_HOLD_MS)) {
+            overspeed = false;   // quiet for long enough
+            float enc_deg = Encoder_GetAngleDeg(&s_encoder);
+            float gap_deg = fabsf(s_cmd_deg - enc_deg);
+
+            if (gap_deg <= STALE_ERROR_DEG) {
+                gap_start_ms = now;            // agrees: restart the timer
+            } else if ((now - gap_start_ms) >= STALE_TIME_MS) {
+                stale          = true;
+                frozen_enc_deg = enc_deg;      // remember where it stuck
+            }
+            if (stale && (fabsf(enc_deg - frozen_enc_deg) > STALE_ALIVE_DEG)) {
+                stale        = false;          // encoder is moving again
+                gap_start_ms = now;
+            }
+        }
+
+        if (limit_btn.stable || overspeed) {
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
             (void)osThreadFlagsSet(s_motion_handle, LIMIT_FLAG);   // tell MotionTask
         } else {
@@ -146,6 +209,8 @@ void App_Init(void) {
     Servo_Init(&s_arm, &s_htim2, TIM_CHANNEL_1);
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
+    Encoder_Init(&s_encoder, &s_htim3);
+    (void)Ema_Init(&s_vel_filter, EMA_ALPHA);
 
     s_motion_handle = osThreadNew(MotionTask, NULL, &s_motion_attr);   // keep the handle
     (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
