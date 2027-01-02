@@ -34,6 +34,9 @@
 #define LIMIT_FLAG        0x01U   // the "limit hit" signal for MotionTask
 #define OVERSPEED_DPS   100.0f  /* filtered speed that counts as a disturbance */
 #define FAULT_HOLD_MS   2000U   /* stay safe this long after the last trip     */
+#define STALE_ERROR_DEG  25.0f  /* command vs encoder gap that is too big */
+#define STALE_TIME_MS    200U   /* gap must last this long                */
+#define STALE_ALIVE_DEG  2.0f   /* movement that proves encoder is alive  */
 
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
@@ -43,6 +46,7 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
 static osThreadId_t      s_motion_handle;   // used to message MotionTask
+static volatile float s_cmd_deg;  // MotionTask writes, SafetyTask reads
 
 #define EMA_ALPHA 0.2f   /* smaller = smoother but slower */
 static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };    // encoder timer
@@ -128,6 +132,9 @@ static void SafetyTask(void* arg) {
     uint32_t last_ms = next_tick;   // time of last encoder update
     bool     overspeed = false;  // is the fault active?
     uint32_t trip_ms   = 0U;     // when it last tripped
+    bool     stale          = false;
+    uint32_t gap_start_ms   = 0U;
+    float    frozen_enc_deg = 0.0f;
 
     for (;;) {
         uint32_t now       = osKernelGetTickCount();
@@ -159,6 +166,19 @@ static void SafetyTask(void* arg) {
 
         if (overspeed && ((now - trip_ms) >= FAULT_HOLD_MS)) {
             overspeed = false;   // quiet for long enough
+            float enc_deg = Encoder_GetAngleDeg(&s_encoder);
+            float gap_deg = fabsf(s_cmd_deg - enc_deg);
+
+            if (gap_deg <= STALE_ERROR_DEG) {
+                gap_start_ms = now;            // agrees: restart the timer
+            } else if ((now - gap_start_ms) >= STALE_TIME_MS) {
+                stale          = true;
+                frozen_enc_deg = enc_deg;      // remember where it stuck
+            }
+            if (stale && (fabsf(enc_deg - frozen_enc_deg) > STALE_ALIVE_DEG)) {
+                stale        = false;          // encoder is moving again
+                gap_start_ms = now;
+            }
         }
 
         if (limit_btn.stable || overspeed) {
