@@ -8,6 +8,7 @@
 #include "ema.h"
 #include "telemetry.h"
 #include "uart_tx.h"
+#include <math.h>       // for fabsf()
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,7 +31,9 @@
 
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
-#define LIMIT_FLAG        0x01U   // the "limit hit" doorbell
+#define LIMIT_FLAG        0x01U   // the "limit hit" signal for MotionTask
+#define OVERSPEED_DPS   100.0f  /* filtered speed that counts as a disturbance */
+#define FAULT_HOLD_MS   2000U   /* stay safe this long after the last trip     */
 
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
@@ -122,7 +125,9 @@ static void SafetyTask(void* arg) {
 
     Debounce_Init(&limit_btn, false, next_tick);
 
-     uint32_t last_ms = next_tick;   // time of last encoder update
+    uint32_t last_ms = next_tick;   // time of last encoder update
+    bool     overspeed = false;  // is the fault active?
+    uint32_t trip_ms   = 0U;     // when it last tripped
 
     for (;;) {
         uint32_t now       = osKernelGetTickCount();
@@ -134,9 +139,16 @@ static void SafetyTask(void* arg) {
             last_ms = now;
 
             float raw_vel_deg_s = Encoder_GetVelocityDegS(&s_encoder);
+            float ema_vel_deg_s = Ema_Update(&s_vel_filter, raw_vel_deg_s);
             float values[3] = { Encoder_GetAngleDeg(&s_encoder),
                                 raw_vel_deg_s,
-                                Ema_Update(&s_vel_filter, raw_vel_deg_s) };
+                                ema_vel_deg_s };
+
+            // fabsf: a shove in either direction counts
+            if (fabsf(ema_vel_deg_s) > OVERSPEED_DPS) {
+                overspeed = true;
+                trip_ms   = now;
+            }
 
             uint8_t frame[TELEMETRY_FRAME_SIZE(3)];   // pack floats into bytes
             size_t  len = Telemetry_PackFrame(frame, sizeof(frame), now, values, 3U);
@@ -145,7 +157,11 @@ static void SafetyTask(void* arg) {
             }
         }
 
-        if (limit_btn.stable) {
+        if (overspeed && ((now - trip_ms) >= FAULT_HOLD_MS)) {
+            overspeed = false;   // quiet for long enough
+        }
+
+        if (limit_btn.stable || overspeed) {
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
             (void)osThreadFlagsSet(s_motion_handle, LIMIT_FLAG);   // tell MotionTask
         } else {
